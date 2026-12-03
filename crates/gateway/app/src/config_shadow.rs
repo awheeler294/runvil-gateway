@@ -8,12 +8,17 @@
 //! file names into its outcome. The shadow mechanics themselves sit in
 //! `gateway-config`; this module only assembles the census and puts its
 //! paths in comparable and displayable form.
+//!
+//! It also holds what a restart leaves behind for rollback: the `.prev`
+//! copies Apply keeps, and the [`RestartFailure`] record the supervisor
+//! writes when it rolls back.
 
 use std::collections::BTreeMap;
 use std::env::VarError;
 use std::path::{Path, PathBuf};
 
-use gateway_config::{pending_report, shadow_path};
+use gateway_config::{pending_report, shadow_path, write_atomic};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{GatewayError, pending_read_error};
 
@@ -93,6 +98,141 @@ fn push_unique(shadowed: &mut Vec<PathBuf>, file: &Path) {
     if !shadowed.contains(&canonical) {
         shadowed.push(canonical);
     }
+}
+
+/// Restores the last config that successfully booted.
+/// Called after a restart fails to boot.
+/// Each real config `<file>` goes back to `<file>.next`, pending again, and
+/// each `<file>.prev` copy becomes the real `<file>`.
+///
+/// `config_path` is the `--config` path, when there was one; otherwise
+/// the boot search finds the file.
+///
+/// Returns bool indicating whether anything was restored.
+///
+/// # Errors
+/// Returns the I/O error of a copy or rename that failed. The real file
+/// exists at every step, so a failure leaves a config to boot on.
+pub fn roll_back_config(config_path: Option<PathBuf>) -> std::io::Result<bool> {
+    let Some(config_path) = crate::boot::discover_for_report(config_path) else {
+        return Ok(false);
+    };
+
+    let mut restored = false;
+
+    for real in [config_path.clone(), config_path.with_extension("env")] {
+        let previous = rollback_path(&real);
+
+        if !previous.exists() {
+            continue;
+        }
+
+        // Copied, not moved: the real file stays in place until the rename
+        // replaces it, so no failure leaves the gateway without a config,
+        // which the next boot would answer by generating a default.
+        if real.exists() {
+            std::fs::copy(&real, shadow_path(&real))?;
+        }
+
+        std::fs::rename(&previous, &real)?;
+        restored = true;
+    }
+
+    Ok(restored)
+}
+
+/// The run-directory file a [`RestartFailure`] is kept in.
+const RESTART_FAILURE_FILE_NAME: &str = "restart-failure.json";
+
+/// The lines of the failed gateway's log a [`RestartFailure`] keeps.
+const LOG_TAIL_LINES: usize = 64;
+
+/// Why the last restart rolled back. The supervisor writes it to the run
+/// directory when a gateway fails to start on an applied config, and the
+/// next gateway to start reports it on `GET /admin/status` as
+/// `restart_failure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartFailure {
+    /// When the restart failed, as RFC 3339.
+    pub at: String,
+
+    /// The failed gateway's exit code; `None` when it had none, because a
+    /// signal ended it or the supervisor stopped it for publishing nothing.
+    pub exit: Option<i32>,
+
+    /// The last lines of the failed gateway's log, which end with why it
+    /// failed.
+    pub log_tail: String,
+}
+
+impl RestartFailure {
+    /// Records a failed start: its `exit` code and the tail of the log in
+    /// the profile directory holding `run_dir`. Each gateway rotates the log
+    /// when it starts, so this must run before the next one starts.
+    #[must_use]
+    pub fn capture(run_dir: &Path, exit: Option<i32>) -> Self {
+        let log_tail = run_dir
+            .parent()
+            .map(gateway_api_discovery::gateway_log_path)
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|log| tail_lines(&String::from_utf8_lossy(&log), LOG_TAIL_LINES))
+            .unwrap_or_default();
+
+        // A well-known Rfc3339 format of a valid `now_utc` cannot fail; the
+        // fallback keeps the field a plain string.
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| String::from("unknown"));
+
+        Self { at, exit, log_tail }
+    }
+
+    /// Writes the record into `run_dir`, replacing any earlier one.
+    ///
+    /// # Errors
+    /// Returns the I/O error of a serialization or write that failed.
+    pub fn write_to(&self, run_dir: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+
+        write_atomic(&run_dir.join(RESTART_FAILURE_FILE_NAME), &json).map_err(std::io::Error::other)
+    }
+
+    /// Reads and removes the record in `run_dir`, so it is reported by one
+    /// gateway only. `None` when there is none; a record that cannot be read
+    /// is logged and removed too.
+    pub(crate) fn take(run_dir: &Path) -> Option<Self> {
+        let path = run_dir.join(RESTART_FAILURE_FILE_NAME);
+
+        let raw = std::fs::read_to_string(&path);
+
+        if raw
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::warn!("could not remove {}: {error}", path.display());
+        }
+
+        let raw = raw
+            .inspect_err(|error| tracing::warn!("could not read {}: {error}", path.display()))
+            .ok()?;
+
+        serde_json::from_str(&raw)
+            .inspect_err(|error| {
+                tracing::warn!("could not parse {}: {error}", path.display());
+            })
+            .ok()
+    }
+}
+
+/// The last `count` lines of `text`, joined by newlines.
+fn tail_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+
+    lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
 /// A comparable form of `path`: canonicalized when it exists, otherwise

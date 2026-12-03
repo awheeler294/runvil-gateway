@@ -5,10 +5,16 @@
 //!
 //! The supervisor does not start the logging system, the child gateway process
 //! owns the log file.
+//!
+//! Only the supervisor receives a terminal's Ctrl-C: the child is detached
+//! from the terminal, and the supervisor stops it by closing its stdin, which
+//! trips the child's watchdog into a graceful stop.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,6 +33,12 @@ const MAX_RESTART_LAUNCHES: u32 = 5;
 /// The wait before a restart's second launch; it doubles for each launch after.
 const BASE_BACKOFF_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Windows' `CREATE_NO_WINDOW` process creation flag: the child gets no
+/// console, so it neither receives the terminal's Ctrl-C nor opens a console
+/// window of its own.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Supervisor entry point: starts and manages the child gateway process,
 /// returning the process exit code when it ends. Holds the launch lock while
 /// the gateway process is running, so another launch attempt attaches to the
@@ -36,6 +48,9 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
         eprintln!("error: no user profile directory for the gateway's run directory");
         return ExitCode::FAILURE;
     };
+
+    let interrupt = Arc::new(Interrupt::default());
+    install_ctrl_c_handler(Arc::clone(&interrupt));
 
     let mut browser = options.serve.browser;
 
@@ -57,7 +72,7 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
             child_options
         };
 
-        let mut child = match SupervisedChild::spawn(&child_options, &run_dir) {
+        let mut child = match SupervisedChild::spawn(&child_options, &run_dir, &interrupt) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("error: could not start the gateway: {error}");
@@ -68,12 +83,20 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
         // Only the first launch opens the browser (or not), subsequent restarts never should.
         browser = false;
 
-        let publication_result = match child.await_publication() {
+        // The failed launch's exit code: the supervisor's own exit code, and
+        // the raw code a rollback records. A child stopped by the supervisor
+        // or by a signal has no raw code.
+        let (publication_result, failed_exit) = match child.await_publication() {
             Ok(Launch::Published(port)) => {
                 preferred_port = Some(port);
 
                 match child.wait_for_exit() {
                     Ok(status) if status.code() == Some(i32::from(RESTART_REQUESTED)) => {
+                        // A Ctrl-C during the restart stops it instead.
+                        if interrupt.is_requested() {
+                            return ExitCode::SUCCESS;
+                        }
+
                         restart_launch_count = 1;
                         continue;
                     }
@@ -91,20 +114,20 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
             // it found serving; the supervisor ends with it.
             Ok(Launch::Exited(status)) if status.success() => return ExitCode::SUCCESS,
 
-            Ok(Launch::Exited(status)) => exit_code(status),
+            Ok(Launch::Exited(status)) => (exit_code(status), status.code()),
 
             Ok(Launch::TimedOut) => {
                 eprintln!(
                     "error: the gateway published no connection within {PUBLICATION_TIMEOUT:?}; stopping it"
                 );
                 child.kill();
-                ExitCode::FAILURE
+                (ExitCode::FAILURE, None)
             }
 
             Err(error) => {
                 eprintln!("error: could not watch the gateway start: {error}");
                 child.kill();
-                ExitCode::FAILURE
+                (ExitCode::FAILURE, None)
             }
         };
 
@@ -114,7 +137,40 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
             return publication_result;
         }
 
+        // A restart that carries an applied change rolls back on its first
+        // failed launch: the config that booted returns, and the change is
+        // pending again. The `.prev` copies are gone afterwards, so a later
+        // failure finds nothing to restore. The record of why is captured
+        // now, before the next child rotates the failed one's log away.
+        match gateway::roll_back_config(options.serve.config_path.clone()) {
+            Ok(true) => {
+                eprintln!(
+                    "warning: the gateway did not start on the applied config; restored the previous config and left the change pending"
+                );
+
+                if let Err(error) =
+                    gateway::RestartFailure::capture(&run_dir, failed_exit).write_to(&run_dir)
+                {
+                    eprintln!("error: could not record the restart failure: {error}");
+                }
+            }
+
+            Ok(false) => {}
+            Err(error) => eprintln!("error: could not restore the previous config: {error}"),
+        }
+
+        // A Ctrl-C ends a failing restart, after its rollback, instead of
+        // relaunching.
+        if interrupt.is_requested() {
+            return publication_result;
+        }
+
         std::thread::sleep(backoff(restart_launch_count));
+
+        if interrupt.is_requested() {
+            return publication_result;
+        }
+
         restart_launch_count += 1;
     }
 }
@@ -137,16 +193,10 @@ enum Launch {
     TimedOut,
 }
 
-/// A running child Gateway, with its held-open stdin and the threads
-/// forwarding its output.
+/// A running child Gateway and the threads forwarding its output. Its stdin
+/// is held by the [`Interrupt`].
 struct SupervisedChild<'a> {
     process: Child,
-
-    #[expect(
-        dead_code,
-        reason = "Needs to be held for the child's lifetime or the child's watchdog will kill it. We never write to it, so its unused."
-    )]
-    stdin: Option<ChildStdin>,
 
     forwarders: Vec<JoinHandle<()>>,
 
@@ -154,10 +204,14 @@ struct SupervisedChild<'a> {
 }
 
 impl<'a> SupervisedChild<'a> {
-    fn spawn(options: &AppOptions, run_dir: &'a PathBuf) -> std::io::Result<Self> {
+    fn spawn(
+        options: &AppOptions,
+        run_dir: &'a PathBuf,
+        interrupt: &Interrupt,
+    ) -> std::io::Result<Self> {
         let mut process = build_child_command(options).spawn()?;
 
-        let stdin = process.stdin.take();
+        interrupt.hold(process.stdin.take());
 
         let forwarders = [
             process
@@ -175,7 +229,6 @@ impl<'a> SupervisedChild<'a> {
 
         Ok(Self {
             process,
-            stdin,
             forwarders,
             run_dir,
         })
@@ -264,7 +317,99 @@ fn build_child_command(options: &AppOptions) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Detached from the terminal, so only the supervisor receives Ctrl-C.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
     command
+}
+
+/// A stop requested with Ctrl-C, shared by the supervisor's loop and its
+/// Ctrl-C handler.
+#[derive(Default)]
+struct Interrupt {
+    requested: AtomicBool,
+
+    // The current child's stdin, held for the child's lifetime: the child's
+    // watchdog stops it gracefully when the pipe closes.
+    child_stdin: Mutex<Option<ChildStdin>>,
+}
+
+impl Interrupt {
+    /// Whether a stop was requested; the supervisor launches no child after.
+    fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Holds a new child's stdin, or closes it at once when a stop was
+    /// already requested.
+    fn hold(&self, stdin: Option<ChildStdin>) {
+        let mut slot = self
+            .child_stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        *slot = stdin;
+
+        // Checked under the lock, after the flag `request` sets before
+        // taking it: whichever runs second closes the stdin.
+        if self.is_requested() {
+            slot.take();
+        }
+    }
+
+    /// Requests the stop and closes the current child's stdin.
+    fn request(&self) {
+        self.requested.store(true, Ordering::SeqCst);
+
+        self.child_stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+/// Handles Ctrl-C on its own thread by requesting a graceful stop. When the
+/// handler cannot be installed, Ctrl-C keeps its default and ends the
+/// supervisor, whose closed stdin still stops the child.
+fn install_ctrl_c_handler(interrupt: Arc<Interrupt>) {
+    let spawned = std::thread::Builder::new()
+        .name("supervisor-ctrl-c".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("warning: could not handle Ctrl-C: {error}");
+                    return;
+                }
+            };
+
+            runtime.block_on(async {
+                if let Err(error) = tokio::signal::ctrl_c().await {
+                    eprintln!("warning: could not handle Ctrl-C: {error}");
+                    return;
+                }
+
+                eprintln!("stopping the gateway");
+                interrupt.request();
+            });
+        });
+
+    if let Err(error) = spawned {
+        eprintln!("warning: could not handle Ctrl-C: {error}");
+    }
 }
 
 /// Control forwarding of the child's output to the supervisor

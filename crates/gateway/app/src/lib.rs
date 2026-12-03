@@ -126,6 +126,7 @@ pub use crate::api_error::{ServeError, StartupError, StartupErrorKind};
 use crate::boot_load::LOCAL_MODELS_UNSUPPORTED;
 #[cfg(not(feature = "stt"))]
 use crate::boot_load::STT_RUNTIME_UNAVAILABLE;
+pub use crate::config_shadow::{RestartFailure, roll_back_config};
 pub use crate::diagnostics::diagnostics_json;
 pub use crate::relaunch::{GatewayStartup, GatewayStartupError, settle_gateway_startup};
 pub use crate::runner::{
@@ -141,7 +142,6 @@ pub use gateway_config::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::Router;
 use tokio::sync::RwLock;
 
 use crate::admin::AdminConfig;
@@ -279,6 +279,8 @@ struct AppState {
     /// [`RESTART_REQUESTED`](crate::RESTART_REQUESTED).
     /// Makes `POST /admin/restart`available.
     supervised: bool,
+    /// Why the last restart rolled back, taken from the run directory at start.
+    restart_failure: Option<config_shadow::RestartFailure>,
     /// Process-lifetime random salt for the `/auth` handoff's session
     /// proof; a restart or key rotation invalidates every minted cookie.
     handoff_salt: [u8; 32],
@@ -297,6 +299,10 @@ struct AppState {
 #[cfg(test)]
 #[path = "lib-park.rs"]
 mod park;
+
+#[path = "lib-router.rs"]
+mod router;
+use router::build_router;
 
 impl AppState {
     /// Awaits the installed test rendezvous at `phase`; a no-op in
@@ -358,6 +364,7 @@ impl AppState {
             reveal: Arc::new(reveal::SpawnLauncher),
             shutdown: Arc::new(shutdown::ShutdownSignal::default()),
             supervised: false,
+            restart_failure: None,
             handoff_salt: {
                 // The OS-seeded CSPRNG, as for the generated bearer key:
                 // the salt keeps a harvested handoff cookie from ever
@@ -419,75 +426,6 @@ impl AppState {
     pub(crate) fn tray_busy_text(&self) -> Option<String> {
         let progress = self.hub.current();
         progress.busy.then_some(progress.text)
-    }
-}
-
-/// Builds the gateway's axum router.
-///
-/// `bound` is the socket the server actually bound. When it is loopback,
-/// the whole surface is wrapped in the shared host-authority wall
-/// ([`shared_loopback::require_loopback_host`]), the DNS-rebinding
-/// defense; a non-loopback bind installs nothing, since a LAN server has
-/// no loopback allowlist to enforce. The [`Gateway::router`] seam passes
-/// `None` and installs no host wall: with no bound socket there is no
-/// authority to allowlist.
-fn build_router(state: AppState, bound: Option<std::net::SocketAddr>) -> Router {
-    // The open tier: every area any admitted peer may reach, each mounted
-    // by its own module. Feature-gated areas merge under the same gate
-    // that compiles them, so a build with a feature off serves exactly
-    // the space of a build with it on, minus that area.
-    let router = Router::new()
-        .merge(relay::routes())
-        .merge(speech::routes())
-        .merge(models::routes())
-        .merge(health::routes())
-        .merge(admin::open::routes());
-    #[cfg(feature = "web-search")]
-    let router = router.merge(web_search::routes());
-    #[cfg(feature = "local")]
-    let router = router.merge(cache::routes());
-    // The walled tier reads secrets in plaintext, writes files, and
-    // launches processes, so it sits behind the shared loopback wall in
-    // every build: a non-loopback peer is refused with 403 before bearer
-    // auth even runs. The wall is applied here, once, at the merge.
-    let router = router.merge(
-        admin::walled::routes()
-            .route_layer(axum::middleware::from_fn(shared_loopback::require_loopback)),
-    );
-    // The SPA asset router arrives with the same loopback wall already
-    // applied inside `routes()`; `nest_service` because the asset router
-    // runs without gateway state.
-    #[cfg(feature = "config-ui")]
-    let router = router.nest_service("/config/", gateway_config_ui::routes());
-    #[cfg(feature = "stt")]
-    let speech_routes = state.speech.routes();
-    let router = router.with_state(state.clone());
-    #[cfg(feature = "stt")]
-    let router = router.merge(
-        speech_routes.route_layer(axum::middleware::from_fn_with_state(
-            state,
-            auth::authorize_stt_route,
-        )),
-    );
-    // The registry is the enumerable form of the table just assembled;
-    // logging it at debug level puts the mounted surface, tier by tier,
-    // in the log of every build without anyone maintaining a list.
-    for route in registry::all() {
-        tracing::debug!(
-            path = route.path,
-            methods = ?route.methods,
-            tier = ?route.tier,
-            "route mounted"
-        );
-    }
-    // The host-authority wall is the outermost layer, so a rebound
-    // hostname is refused before any route logic runs.
-    match bound {
-        Some(bound) => router.layer(axum::middleware::from_fn_with_state(
-            bound,
-            shared_loopback::require_loopback_host,
-        )),
-        None => router,
     }
 }
 

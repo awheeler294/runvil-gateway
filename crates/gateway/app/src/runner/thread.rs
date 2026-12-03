@@ -280,6 +280,13 @@ fn serve_thread(
     if let Some(config_path) = &rollback_config_path {
         crate::config_shadow::remove_rollback_config(config_path);
     }
+    // A rollback's record is taken only once a gateway has started, so a
+    // gateway that also fails leaves it for the next.
+    let gateway = gateway.with_restart_failure(
+        options
+            .resolved_run_dir()
+            .and_then(|run_dir| crate::config_shadow::RestartFailure::take(&run_dir)),
+    );
     tracing::info!("gateway serving on {address}");
     let _ = ready.send(Ok(Ready {
         url: format!("http://{address}"),

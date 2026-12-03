@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::AppState;
 use crate::auth::AuthedCaller;
+use crate::config_shadow::RestartFailure;
 use crate::error::GatewayError;
 #[cfg(feature = "stt")]
 use crate::models::with_speech_endpoint;
@@ -44,6 +45,9 @@ struct StatusReply {
     /// Whether a supervisor runs this gateway, so `POST /admin/restart` is
     /// available and the config UI offers Restart to Apply.
     supervised: bool,
+    /// Why the last restart rolled back to the config that booted, `null`
+    /// when it did not.
+    restart_failure: Option<RestartFailure>,
     /// The active profile's `models` allowlist, when it declared one.
     model_allowlist: Option<Vec<String>>,
     /// Running local children; zero in a headless build.
@@ -158,6 +162,7 @@ async fn admin_status(
         loading_models: live.loading.iter().cloned().collect(),
         config_generation: state.config_generation.to_string(),
         supervised: state.supervised,
+        restart_failure: state.restart_failure.clone(),
         model_allowlist: live.model_allowlist.clone(),
         local_children,
         vram_gb,

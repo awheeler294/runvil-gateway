@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use crate::commands::Command;
+use crate::config_shadow::RestartFailure;
 use crate::error::GatewayError;
 use crate::models::{EndpointStatus, endpoint_status};
 use crate::test_support::{app_state, parking_executor, serve_state, wait_until};
@@ -307,4 +308,34 @@ async fn the_status_response_reports_whether_a_supervisor_runs_the_gateway() {
 
     let supervised = get_status(supervised_state).await;
     assert_eq!(supervised["supervised"], true);
+}
+
+#[tokio::test]
+async fn the_status_response_reports_the_last_restart_failure() {
+    let without = get_status(state()).await;
+    assert!(
+        without["restart_failure"].is_null(),
+        "a gateway with no rollback behind it should report none: {without}"
+    );
+
+    let failed_state = {
+        let mut state = state();
+        state.restart_failure = Some(RestartFailure {
+            at: "2026-12-03T00:00:00Z".to_owned(),
+            exit: Some(1),
+            log_tail: "error: configuration error".to_owned(),
+        });
+        state
+    };
+
+    let with = get_status(failed_state).await;
+    assert_eq!(
+        with["restart_failure"],
+        serde_json::json!({
+            "at": "2026-12-03T00:00:00Z",
+            "exit": 1,
+            "log_tail": "error: configuration error",
+        }),
+        "the status should carry the rollback's record"
+    );
 }

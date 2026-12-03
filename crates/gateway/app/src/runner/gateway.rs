@@ -79,6 +79,17 @@ impl Gateway {
         self
     }
 
+    /// Sets the record of the last restart's rollback, for
+    /// `GET /admin/status` to report.
+    pub(super) fn with_restart_failure(
+        mut self,
+        restart_failure: Option<crate::config_shadow::RestartFailure>,
+    ) -> Gateway {
+        self.state.restart_failure = restart_failure;
+
+        self
+    }
+
     /// Enqueues the boot load for `profile`, or nothing when no profile is
     /// selected: the local runtime then stays empty for the process
     /// lifetime and the remote table published at assembly is the whole

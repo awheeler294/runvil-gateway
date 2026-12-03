@@ -67,6 +67,26 @@ fn request_restart(port: u16) {
     assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
 }
 
+/// The `GET /admin/status` reply of the gateway serving on `port`.
+fn get_status(port: u16) -> serde_json::Value {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime
+        .block_on(async {
+            reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/admin/status"))
+                .bearer_auth("test-token")
+                .send()
+                .await?
+                .json()
+                .await
+        })
+        .expect("the status request should succeed")
+}
+
 /// Waits for a discovery file published by a process other than `old_pid`.
 fn wait_for_new_child(run_dir: &Path, old_pid: u32) -> GatewayDiscoveryFile {
     let deadline = Instant::now() + BOOT_TIMEOUT;
@@ -299,5 +319,119 @@ fn a_restart_whose_launches_all_fail_stops_after_five() {
         launches(&supervisor.stdout()),
         6,
         "the first boot and five restart launches"
+    );
+}
+
+/// A restart that fails on an applied config rolls back: the config that
+/// booted returns, the rejected edit is pending as `.next`, and a child
+/// serves on the restored config, on the same port.
+#[test]
+fn a_restart_that_fails_on_an_applied_config_rolls_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = race_config(&temp);
+    let booted = std::fs::read_to_string(&config).expect("reading the config should succeed");
+    let mut supervisor = GatewayProcess::spawn_headless_launch(&config, temp.path(), &[]);
+
+    let first = wait_for_connection(&run_dir(&temp), BOOT_TIMEOUT);
+
+    // What Apply leaves: the booted config kept as `.prev`, the new one real.
+    // The new one names a variable nothing defines, so it cannot load.
+    let rejected = booted.replace(
+        "api_key = \"test-token\"",
+        "api_key = \"${RUNVIL_TEST_ROLLBACK_UNDEFINED}\"",
+    );
+    assert_ne!(rejected, booted, "the rejected config should differ");
+
+    std::fs::write(temp.path().join("gateway.toml.prev"), &booted)
+        .expect("writing the rollback copy should succeed");
+    std::fs::write(&config, &rejected).expect("applying the broken config should succeed");
+
+    request_restart(first.port);
+
+    let restored = wait_for_new_child(&run_dir(&temp), first.pid);
+
+    assert_eq!(
+        std::fs::read_to_string(&config).expect("reading the config should succeed"),
+        booted,
+        "the config that booted should be restored"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("gateway.toml.next"))
+            .expect("the rejected edit should be pending"),
+        rejected,
+        "the rejected edit should be pending again"
+    );
+    assert!(
+        !temp.path().join("gateway.toml.prev").exists(),
+        "the rollback copy should be gone"
+    );
+    assert_eq!(
+        restored.port, first.port,
+        "the restored child should keep the port"
+    );
+    assert!(
+        supervisor.try_wait().is_none(),
+        "the supervisor should keep running after a rollback"
+    );
+
+    let status = get_status(restored.port);
+    let failure = &status["restart_failure"];
+    assert_eq!(
+        failure["exit"], 1,
+        "the record should carry the failed child's exit code: {status}"
+    );
+    assert!(
+        failure["log_tail"]
+            .as_str()
+            .is_some_and(|tail| tail.contains("RUNVIL_TEST_ROLLBACK_UNDEFINED")),
+        "the record's log tail should say why the child failed: {status}"
+    );
+    assert!(
+        !run_dir(&temp).join("restart-failure.json").exists(),
+        "the restored child should have taken the record"
+    );
+
+    supervisor.stop(EXIT_TIMEOUT);
+}
+
+/// A Ctrl-C reaches only the supervisor, which stops its child gracefully by
+/// closing the child's stdin, and ends with the child's 0. The child removes
+/// its discovery file, which a child killed by the signal would leave behind.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_stops_the_child_gracefully_and_the_supervisor_with_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = race_config(&temp);
+    let mut supervisor = GatewayProcess::spawn_headless_launch(&config, temp.path(), &[]);
+
+    let connection = wait_for_connection(&run_dir(&temp), BOOT_TIMEOUT);
+
+    let supervisor_pid = sysinfo::Pid::from_u32(supervisor.id());
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[supervisor_pid]), true);
+
+    let interrupted = system
+        .process(supervisor_pid)
+        .expect("the supervisor should be running")
+        .kill_with(sysinfo::Signal::Interrupt);
+    assert_eq!(
+        interrupted,
+        Some(true),
+        "the supervisor should accept the interrupt"
+    );
+
+    let status = supervisor.wait_for_exit(EXIT_TIMEOUT);
+
+    assert!(
+        status.success(),
+        "an interrupted supervisor should end with its child's 0, got {status}"
+    );
+    assert!(
+        process_exited(connection.pid),
+        "the child should have exited"
+    );
+    assert!(
+        !gateway_api_discovery::gateway_discovery_file_path(&run_dir(&temp)).exists(),
+        "the child should have stopped gracefully and removed its discovery file"
     );
 }
