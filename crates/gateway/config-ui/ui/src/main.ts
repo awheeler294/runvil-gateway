@@ -29,7 +29,7 @@ import { createToastStack } from "shared-ui/toast";
 import { startRouter } from "./router";
 import { ConfigStore } from "./services/config-store";
 import { GatewayApi, GatewayHttpError } from "./services/gateway-api";
-import type { FetchLike } from "./services/gateway-api";
+import type { FetchLike, GatewayStatus } from "./services/gateway-api";
 import { HfApi } from "./services/hf-api";
 import { PanelBridge, parseBridgeOrigin, type BridgeWindow } from "./services/panel-bridge";
 import { SheetStore } from "./services/sheet-store";
@@ -55,6 +55,19 @@ export { matchRoute } from "./router";
 /** The toast for an apply the user (or a revert) cancelled before its commit. */
 const APPLY_CANCELLED_MESSAGE = "Apply cancelled - your pending changes are still staged";
 
+/** The toast for a restart that rolled back to the config that booted. */
+const RESTART_ROLLED_BACK_MESSAGE =
+  "The gateway could not start with the new configuration - it restarted on the previous one, and your changes are pending again";
+
+/** The text of the banner a rolled-back restart raises. */
+const RESTART_FAILED_BANNER = "Restart failed; your changes were restored as pending.";
+
+/** How long a restart waits for the restarted gateway to answer. */
+const RESTART_TIMEOUT_MS = 60_000;
+
+/** How often a restart polls `config_generation` for the new gateway. */
+const RESTART_POLL_MS = 1_000;
+
 /** The window surface boot needs; tests hand in a jsdom window. */
 export interface BootWindow {
   /** Location for mode detection (search) and routing (hash). */
@@ -79,6 +92,10 @@ export interface BootOptions {
   bridgeTimeoutMs?: number;
   /** Sheet-store poll interval override, for tests. */
   sheetPollMs?: number;
+  /** Restart wait bound override, for tests. */
+  restartTimeoutMs?: number;
+  /** Restart wait poll interval override, for tests. */
+  restartPollMs?: number;
 }
 
 /** Boots the SPA into `root`. */
@@ -235,6 +252,11 @@ function mountLiveDesk(
   let observedConfigGeneration: string | null = null;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Whether applying the pending changes restarts the gateway: they take a
+  // restart, and a supervisor can run one. Otherwise Apply keeps today's
+  // behavior and the restart banner asks for a manual restart.
+  const restartToApply = (): boolean => store.dirty.restart_required && store.supervised;
+
   // Raised by any operation the gateway answers with `restart_required`
   // (a config apply touching a boot-owned section, a profile selection);
   // it polls `config_generation` and clears itself once the process
@@ -244,16 +266,25 @@ function mountLiveDesk(
   restartBanner.hidden = true;
   restartBanner.textContent = "Restart the gateway to apply these changes.";
 
+  // Each watch is numbered, so a restart the desk runs itself can end the
+  // watch even while one of its polls is in flight.
+  let restartWatch = 0;
+
   const watchForRestart = (): void => {
     if (restartTimer !== null) {
       clearTimeout(restartTimer);
     }
+    restartWatch += 1;
+    const watch = restartWatch;
     const poll = async (): Promise<void> => {
-      if (disposed) {
+      if (disposed || watch !== restartWatch) {
         return;
       }
       try {
         const status = await api.getStatus();
+        if (watch !== restartWatch) {
+          return;
+        }
         if (
           observedConfigGeneration !== null &&
           status.config_generation !== "" &&
@@ -267,7 +298,7 @@ function mountLiveDesk(
       } catch {
         // A restart briefly drops the listener; the next poll retries.
       }
-      if (disposed) {
+      if (disposed || watch !== restartWatch) {
         return;
       }
       restartTimer = setTimeout(() => void poll(), 1_000);
@@ -280,6 +311,132 @@ function mountLiveDesk(
     watchForRestart();
   };
 
+  // Resolves with the status of the gateway that replaced the one at
+  // `previous`, once one answers with a new `config_generation`, or null
+  // when none does within the bound. The listener drops while the gateway
+  // restarts, so a failed poll retries.
+  const restartTimeoutMs = options.restartTimeoutMs ?? RESTART_TIMEOUT_MS;
+  const restartPollMs = options.restartPollMs ?? RESTART_POLL_MS;
+  const awaitRestart = async (previous: string): Promise<GatewayStatus | null> => {
+    const deadline = Date.now() + restartTimeoutMs;
+    while (!disposed && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, restartPollMs));
+      try {
+        const status = await api.getStatus();
+        if (status.config_generation !== "" && status.config_generation !== previous) {
+          return status;
+        }
+      } catch {
+        // Not answering yet.
+      }
+    }
+    return null;
+  };
+
+  // Restarts the supervised gateway, waits for its replacement, and
+  // reloads the desk from it. Returns the new gateway's status, whose
+  // `restart_failure` says whether the restart rolled back to the config
+  // that booted. Throws when the gateway refuses or does not come back.
+  const restartGateway = async (): Promise<GatewayStatus> => {
+    const previous = (await api.getStatus()).config_generation;
+    await api.restart();
+    const status = await awaitRestart(previous);
+    if (status === null) {
+      throw new Error(
+        `The gateway did not come back within ${Math.round(restartTimeoutMs / 1_000)} s after the restart`,
+      );
+    }
+    observedConfigGeneration = status.config_generation;
+    // This restart is the one the banner asked for: its watch ends here,
+    // because it compares against the generation just recorded.
+    restartWatch += 1;
+    if (restartTimer !== null) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    restartBanner.hidden = true;
+    switcher.setActiveProfile(status.profile);
+    await store.load();
+    return status;
+  };
+
+  // The toast that ends a restart: a rollback is an error, because the
+  // gateway is running the config that booted and the change is pending.
+  const announceRestart = (status: GatewayStatus, success: string): void => {
+    if (status.restart_failure !== null) {
+      toasts.show(RESTART_ROLLED_BACK_MESSAGE, "error");
+    } else {
+      toasts.show(success, "success");
+    }
+  };
+
+  // The restart banner's Restart now: a profile selection, the one change
+  // that needs a restart without a pending file to apply.
+  const runRestart = async (): Promise<void> => {
+    if (applying) {
+      return;
+    }
+    applying = true;
+    overlay.open("Restarting gateway");
+    try {
+      const status = await restartGateway();
+      overlay.finish();
+      announceRestart(status, "Gateway restarted");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The restart failed";
+      overlay.fail(message);
+      toasts.show(message, "error");
+    } finally {
+      applying = false;
+    }
+  };
+
+  const restartNow = document.createElement("button");
+  restartNow.type = "button";
+  restartNow.className = "button button-xs button-primary banner-restart-now";
+  restartNow.textContent = "Restart now";
+  restartNow.addEventListener("click", () => void runRestart());
+  const restartText = document.createElement("span");
+  restartText.textContent = restartBanner.textContent;
+  restartBanner.replaceChildren(restartText, restartNow);
+
+  // Raised while the running gateway reports a restart that rolled back:
+  // it booted on the config that was running before, and the change that
+  // failed is pending again. The log tail says why it failed.
+  const failureBanner = document.createElement("div");
+  failureBanner.className = "banner banner-restart-failure";
+  failureBanner.setAttribute("role", "alert");
+  failureBanner.hidden = true;
+  let shownFailure: string | null = null;
+
+  const renderRestartFailure = (): void => {
+    const failure = store.restartFailure;
+    if (failure === null) {
+      failureBanner.hidden = true;
+      shownFailure = null;
+      return;
+    }
+    failureBanner.hidden = false;
+    // Rebuilt only for a new record, so an open disclosure stays open
+    // across the store's other notifications.
+    if (shownFailure === failure.at) {
+      return;
+    }
+    shownFailure = failure.at;
+    const text = document.createElement("p");
+    text.className = "banner-restart-failure-text";
+    text.textContent = RESTART_FAILED_BANNER;
+    const details = document.createElement("details");
+    details.className = "restart-failure-details";
+    const summary = document.createElement("summary");
+    summary.textContent = "Why it failed";
+    const log = document.createElement("pre");
+    log.className = "restart-failure-log";
+    log.textContent = failure.log_tail === "" ? "The gateway wrote no log." : failure.log_tail;
+    details.append(summary, log);
+    failureBanner.replaceChildren(text, details);
+  };
+
   const switcher = createProfileSwitcher({ store, toasts, onRestartRequired: raiseRestartBanner });
 
   const runApply = async (): Promise<void> => {
@@ -287,19 +444,27 @@ function mountLiveDesk(
       return;
     }
     applying = true;
-    overlay.open("Applying configuration");
+    overlay.open(restartToApply() ? "Restarting gateway" : "Applying configuration");
     try {
       const outcome = await store.apply();
-      overlay.finish();
-      if (outcome.restart_required) {
-        raiseRestartBanner();
+      if (outcome.restart_required && store.supervised) {
+        // Restart to Apply: the restart lands the change, so the files, the
+        // desk, and the running gateway agree again.
+        const status = await restartGateway();
+        overlay.finish();
+        announceRestart(status, "Configuration applied and the gateway restarted");
+      } else {
+        overlay.finish();
+        if (outcome.restart_required) {
+          raiseRestartBanner();
+        }
+        toasts.show(
+          outcome.restart_required
+            ? "Configuration applied - restart the gateway to finish"
+            : "Configuration applied",
+          "success",
+        );
       }
-      toasts.show(
-        outcome.restart_required
-          ? "Configuration applied - restart the gateway to finish"
-          : "Configuration applied",
-        "success",
-      );
       bridge?.notifyAction("apply");
     } catch (error) {
       const message =
@@ -352,7 +517,9 @@ function mountLiveDesk(
 
   const renderPendingState = (): void => {
     const count = store.dirty.pending_files.length;
-    tabBar.setPendingCount(count);
+    tabBar.setPendingCount(count, restartToApply());
+    restartNow.hidden = !store.supervised;
+    renderRestartFailure();
     if (bannerArmed === null && store.loaded && !store.loadError) {
       bannerArmed = store.dirty.dirty;
     }
@@ -376,7 +543,7 @@ function mountLiveDesk(
     const apply = document.createElement("button");
     apply.type = "button";
     apply.className = "button button-xs button-primary banner-apply";
-    apply.textContent = "Apply";
+    apply.textContent = restartToApply() ? "Restart to Apply" : "Apply";
     apply.addEventListener("click", () => void runApply());
     const revert = document.createElement("button");
     revert.type = "button";
@@ -389,7 +556,7 @@ function mountLiveDesk(
 
   const bannerBox = document.createElement("div");
   bannerBox.className = "banner-stack";
-  bannerBox.append(restartBanner, banner);
+  bannerBox.append(failureBanner, restartBanner, banner);
   // The bottom status bar: standalone only. Panel mode hides it - the
   // workshop owns status display there.
   const statusBar =

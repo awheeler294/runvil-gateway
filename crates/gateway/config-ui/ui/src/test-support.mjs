@@ -81,7 +81,7 @@ export function sseChannel() {
 
 /** An empty dirty report: no shadow files exist. */
 function cleanDirty() {
-  return { dirty: false, pending_files: [], changed_sections: [] };
+  return { dirty: false, pending_files: [], changed_sections: [], restart_required: false };
 }
 
 /**
@@ -561,13 +561,28 @@ function redactSecrets(view) {
  * 404s, putting the sheet store in its error state without polling;
  * `onCloudModels` overrides the reply entirely, for staged
  * loading-then-loaded sequences) and `POST /admin/cloud-models/refresh`
- * answers 202.
+ * answers 202. The restart surface: `/admin/status` reports `supervised`
+ * and `restart_failure` (`restartFailure`, null by default), and `POST
+ * /admin/restart` refuses an unsupervised gateway with 409
+ * `restart_unavailable` the way the gateway does. A supervised restart
+ * counts into `state.restartCalls` and stands in for the replacement
+ * gateway: it advances the config generation to
+ * `configGenerationAfterRestart` (default: the current one plus
+ * `-restarted`) and reports `restartFailureAfterRestart` (null by default)
+ * as its `restart_failure`, running the persisted profile selection.
+ * `restartStalls` leaves the generation alone,
+ * as a gateway that never comes back.
  */
 export function gatewayStub({
   profile = "default",
   selected = profile,
   configGeneration = "generation-1",
   configGenerationAfterApply,
+  supervised = false,
+  restartFailure = null,
+  configGenerationAfterRestart,
+  restartFailureAfterRestart = null,
+  restartStalls = false,
   models = [],
   key,
   config,
@@ -614,6 +629,12 @@ export function gatewayStub({
     switchCalls: [],
     /** Process-lifetime config generation returned by admin status. */
     configGeneration,
+    /** Whether a supervisor runs the gateway, as admin status reports it. */
+    supervised,
+    /** The rolled-back restart admin status reports; null for none. */
+    restartFailure,
+    /** Count of POST /admin/restart calls a supervised gateway accepted. */
+    restartCalls: 0,
     /** The live activity snapshot returned by admin status. */
     progress: progress ?? { busy: false, text: "" },
     /** The command queue readout returned by admin status. */
@@ -713,6 +734,8 @@ export function gatewayStub({
         profile: state.active,
         models,
         config_generation: state.configGeneration,
+        supervised: state.supervised,
+        restart_failure: state.restartFailure,
         vram_gb: state.vramGb,
         progress: state.progress,
         queue: state.queue,
@@ -742,10 +765,35 @@ export function gatewayStub({
           dirty: true,
           pending_files: [...new Set([...state.dirty.pending_files, file])],
           changed_sections: state.dirty.changed_sections,
+          // The env file reaches the process only at boot.
+          restart_required: true,
         };
         return jsonResponse({ shadow: `${file}.next` });
       }
       return jsonResponse(state.env);
+    }
+    if (url.endsWith("/admin/restart")) {
+      if (!state.supervised) {
+        return jsonResponse(
+          {
+            error: {
+              message: "the gateway is not running under a supervisor; restart it by hand",
+              type: "invalid_request_error",
+              code: "restart_unavailable",
+            },
+          },
+          409,
+        );
+      }
+      state.restartCalls += 1;
+      if (!restartStalls) {
+        state.configGeneration =
+          configGenerationAfterRestart ?? `${state.configGeneration}-restarted`;
+        state.restartFailure = restartFailureAfterRestart;
+        // The replacement boots the persisted selection.
+        state.active = state.selected;
+      }
+      return new Response(null, { status: 202 });
     }
     if (url.endsWith("/admin/switch-profile")) {
       const body = JSON.parse(init.body ?? "{}");
@@ -829,6 +877,7 @@ export function gatewayStub({
           dirty: true,
           pending_files: ["gateway.toml"],
           changed_sections: [],
+          restart_required: false,
         };
         return jsonResponse({ shadow: "gateway.toml.next" });
       }

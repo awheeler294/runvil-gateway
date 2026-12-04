@@ -767,8 +767,13 @@ export function createDiscoverPage(deps: DiscoverPageDeps): DiscoverPage {
           "info",
         );
       } else {
+        // A model and its profile are restart sections, so a supervised
+        // gateway's button reads Restart to Apply; otherwise Apply leaves
+        // the restart to the user.
         toasts.show(
-          `${staged.name} added to ${staged.profile} - Apply and restart to download`,
+          store.supervised
+            ? `${staged.name} added to ${staged.profile} - Restart to Apply to download`
+            : `${staged.name} added to ${staged.profile} - Apply and restart to download`,
           "success",
         );
       }

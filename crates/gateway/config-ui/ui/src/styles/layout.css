@@ -189,14 +189,39 @@
 	}
 	.banner-restart,
 	.banner-warning,
-	.banner-danger {
+	.banner-danger,
+	.banner-restart-failure {
 		border-left-width: 4px;
 	}
 	.banner-restart {
 		border-left-color: var(--warning);
 	}
-	.banner-danger {
+	.banner-danger,
+	.banner-restart-failure {
 		border-left-color: var(--danger);
+	}
+	/* The rolled-back restart: the message above a disclosure holding the
+	   failed gateway's log tail, which scrolls inside a bounded box. */
+	.banner-restart-failure {
+		flex-direction: column;
+		align-items: stretch;
+		gap: var(--space-2);
+	}
+	.banner-restart-failure-text {
+		margin: 0;
+	}
+	.restart-failure-details summary {
+		cursor: pointer;
+	}
+	.restart-failure-log {
+		max-block-size: 16rem;
+		margin-block: var(--space-2) 0;
+		padding: 0.75rem;
+		border-radius: var(--radius);
+		background: var(--bg-tertiary);
+		overflow: auto;
+		font-size: 0.75rem;
+		white-space: pre-wrap;
 	}
 
 	/* Toast stack, bottom-right: shared-ui/toast.css defines the rules;

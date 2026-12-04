@@ -57,7 +57,7 @@ export interface TabBarOptions {
   showMedallion: boolean;
   /** The profile switcher element (or its panel-mode placeholder). */
   switcher: HTMLElement;
-  /** Fired when the Apply (N) button is pressed. */
+  /** Fired when the Apply (N) or Restart to Apply (N) button is pressed. */
   onApply?: () => void;
   /** Fired when the Revert All button is pressed. */
   onRevertAll?: () => void;
@@ -74,9 +74,10 @@ export interface TabBar {
   /**
    * Shows Apply (N) + Revert All when `count` is positive, hides the
    * pair at zero. `count` is the pending-file count from the dirty
-   * report.
+   * report. `restart` relabels the button Restart to Apply (N): the
+   * changes take a restart, and a supervisor can run it.
    */
-  setPendingCount(count: number): void;
+  setPendingCount(count: number, restart?: boolean): void;
 }
 
 /** Builds the tab bar. */
@@ -145,7 +146,7 @@ export function createTabBar(options: TabBarOptions): TabBar {
 
   return {
     element,
-    setPendingCount(count: number): void {
+    setPendingCount(count: number, restart = false): void {
       if (count <= 0) {
         pending.replaceChildren();
         return;
@@ -153,7 +154,7 @@ export function createTabBar(options: TabBarOptions): TabBar {
       const apply = document.createElement("button");
       apply.type = "button";
       apply.className = "button button-sm button-primary apply-button";
-      apply.textContent = `Apply (${count})`;
+      apply.textContent = restart ? `Restart to Apply (${count})` : `Apply (${count})`;
       apply.addEventListener("click", () => options.onApply?.());
       const revert = document.createElement("button");
       revert.type = "button";

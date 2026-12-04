@@ -157,3 +157,67 @@ test("a refused switch toasts the gateway's message and keeps the old selection"
   assert.equal(stub.state.selected, "default", "the refusal changed nothing");
   assert.match(root.querySelector(".profile-switcher > button").textContent, /default/);
 });
+
+/** Polls `predicate` until it holds, failing with `what` after `ms`. */
+async function until(predicate, what, ms = 2_000) {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, `${what} within ${ms} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test("Restart now on a supervised gateway restarts into the selected profile", async (t) => {
+  const stub = gatewayStub({ key: "k", config: modelsFixture(), supervised: true });
+  // Long enough for a leftover banner poll to tick: none may remain.
+  t.after(() => new Promise((resolve) => setTimeout(resolve, 1_050)));
+  const { root } = await bootApp({
+    key: "k",
+    stub,
+    options: { restartPollMs: 5, restartTimeoutMs: 200 },
+  });
+
+  await pick(root, "travel");
+  const restartNow = root.querySelector(".banner-restart-now");
+  assert.equal(restartNow.hidden, false, "a supervised gateway offers Restart now");
+
+  restartNow.click();
+
+  await until(
+    () => [...root.ownerDocument.querySelectorAll(".toast-success")].some((toast) =>
+      /Gateway restarted/.test(toast.textContent),
+    ),
+    "the restart's success toast",
+  );
+  assert.equal(stub.state.restartCalls, 1, "one restart");
+  assert.equal(stub.state.active, "travel", "the restarted gateway runs the selection");
+  assert.equal(root.querySelector(".banner-restart").hidden, true, "the banner clears");
+  assert.match(
+    root.querySelector(".profile-switcher > button").textContent,
+    /travel/,
+    "the switcher shows the running profile",
+  );
+});
+
+test("an unsupervised gateway's restart banner offers no Restart now", async (t) => {
+  const stub = gatewayStub({ key: "k", config: modelsFixture() });
+  t.after(async () => {
+    stub.state.configGeneration = "generation-2";
+    await new Promise((resolve) => setTimeout(resolve, 1_050));
+  });
+  const { root } = await bootApp({ key: "k", stub });
+
+  await pick(root, "travel");
+
+  assert.equal(root.querySelector(".banner-restart").hidden, false, "the banner shows");
+  assert.equal(
+    root.querySelector(".banner-restart-now").hidden,
+    true,
+    "only a supervisor can restart the gateway",
+  );
+  assert.match(
+    root.querySelector(".banner-restart").textContent,
+    /Restart the gateway to apply these changes/,
+    "the banner keeps asking for a manual restart",
+  );
+});

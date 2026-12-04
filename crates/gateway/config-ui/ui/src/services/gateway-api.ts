@@ -62,6 +62,13 @@ export interface GatewayStatus {
   models: string[];
   /** Process-lifetime config generation, changed by a gateway restart. */
   config_generation: string;
+  /**
+   * Whether a supervisor runs the gateway, so `POST /admin/restart` is
+   * available and a change that needs a restart can apply with one.
+   */
+  supervised: boolean;
+  /** Why the last restart rolled back; null when it did not. */
+  restart_failure: RestartFailure | null;
   /** Declared VRAM total of the active local and STT models, in GiB. */
   vram_gb: number;
   /** The hub's current activity snapshot. */
@@ -72,6 +79,19 @@ export interface GatewayStatus {
   endpoints: EndpointStatus[];
 }
 
+/**
+ * A restart that failed to boot on an applied config, which the supervisor
+ * rolled back: the change is pending again.
+ */
+export interface RestartFailure {
+  /** When the restart failed, as RFC 3339. */
+  at: string;
+  /** The failed gateway's exit code; null when it had none. */
+  exit: number | null;
+  /** The last lines of the failed gateway's log, ending with why it failed. */
+  log_tail: string;
+}
+
 /** The shape of `GET /admin/config-dirty`: the pending-shadow report. */
 export interface DirtyReport {
   /** Whether any shadow file exists. */
@@ -80,6 +100,8 @@ export interface DirtyReport {
   pending_files: string[];
   /** Top-level TOML sections the pending view changes. */
   changed_sections: string[];
+  /** Whether applying the pending changes takes a gateway restart. */
+  restart_required: boolean;
 }
 
 /** One unconfigured file from `GET /admin/orphans`. */
@@ -453,6 +475,8 @@ export class GatewayApi {
         : [],
       config_generation:
         typeof data["config_generation"] === "string" ? data["config_generation"] : "",
+      supervised: data["supervised"] === true,
+      restart_failure: parseRestartFailure(data["restart_failure"]),
       vram_gb: numberOrZero(data["vram_gb"]),
       progress: parseProgress(data["progress"]),
       queue: {
@@ -550,6 +574,7 @@ export class GatewayApi {
       dirty: data["dirty"] === true,
       pending_files: stringArray(data["pending_files"]),
       changed_sections: stringArray(data["changed_sections"]),
+      restart_required: data["restart_required"] === true,
     };
   }
 
@@ -565,6 +590,19 @@ export class GatewayApi {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+    if (!response.ok) {
+      throw await refusalError(response);
+    }
+  }
+
+  /**
+   * Restarts the gateway via `POST /admin/restart`. Only a supervised
+   * gateway can; an unsupervised one refuses with 409. The gateway answers
+   * before it stops, and its replacement serves on the same port with a
+   * new `config_generation`.
+   */
+  async restart(): Promise<void> {
+    const response = await this.send("/admin/restart", { method: "POST" });
     if (!response.ok) {
       throw await refusalError(response);
     }
@@ -938,10 +976,9 @@ export class GatewayApi {
    */
   async hfReadme(repo: string, signal?: AbortSignal): Promise<string | null> {
     const encoded = repo.split("/").map(encodeURIComponent).join("/");
-    const key = this.storage.getItem(API_KEY_STORAGE_KEY) ?? "";
     const response = await this.transport(
       this.base + `/admin/hf/model/${encoded}/readme`,
-      { headers: { Authorization: `Bearer ${key}` }, signal },
+      { headers: this.authorization(), signal },
     );
     if (response.status === 404) {
       return null;
@@ -986,9 +1023,8 @@ export class GatewayApi {
    * unauthorized path.
    */
   private async sendHf(path: string, signal?: AbortSignal): Promise<Response> {
-    const key = this.storage.getItem(API_KEY_STORAGE_KEY) ?? "";
     const response = await this.transport(this.base + path, {
-      headers: { Authorization: `Bearer ${key}` },
+      headers: this.authorization(),
       signal,
     });
     if (response.status === 401) {
@@ -1013,6 +1049,19 @@ export class GatewayApi {
     return response;
   }
 
+  /**
+   * The stored bearer key as an `Authorization` header, or no header when
+   * none is stored: the `/auth` handoff authenticates by cookie, and a
+   * blank bearer is a presented-but-wrong credential, which the gateway
+   * refuses even from loopback. Without the header, a loopback gateway
+   * that trusts loopback still admits the page once the cookie expires,
+   * as a restart does.
+   */
+  private authorization(): Record<string, string> {
+    const key = this.storage.getItem(API_KEY_STORAGE_KEY);
+    return key === null ? {} : { Authorization: `Bearer ${key}` };
+  }
+
   /** GETs a JSON endpoint, throwing on any non-success status. */
   private async getJson(path: string, signal?: AbortSignal): Promise<unknown> {
     const response = await this.send(path, { signal });
@@ -1027,9 +1076,10 @@ export class GatewayApi {
    * `onUnauthorized`, and throws {@link UnauthorizedError}.
    */
   private async send(path: string, init: RequestInit = {}): Promise<Response> {
-    const key = this.storage.getItem(API_KEY_STORAGE_KEY) ?? "";
     const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${key}`);
+    for (const [name, value] of Object.entries(this.authorization())) {
+      headers.set(name, value);
+    }
     const response = await this.transport(this.base + path, { ...init, headers });
     if (response.status === 401) {
       this.clearKey();
@@ -1179,6 +1229,22 @@ function parseProgress(value: unknown): Progress {
   return {
     busy: record?.["busy"] === true,
     text: typeof record?.["text"] === "string" ? record["text"] : "",
+  };
+}
+
+/**
+ * Reads a `RestartFailure` off an external value; null when there is none
+ * or it is malformed, so no banner shows for a record the UI cannot read.
+ */
+function parseRestartFailure(value: unknown): RestartFailure | null {
+  const record = optionalRecord(value);
+  if (record === null || typeof record["log_tail"] !== "string") {
+    return null;
+  }
+  return {
+    at: typeof record["at"] === "string" ? record["at"] : "",
+    exit: numberOrNull(record["exit"]),
+    log_tail: record["log_tail"],
   };
 }
 

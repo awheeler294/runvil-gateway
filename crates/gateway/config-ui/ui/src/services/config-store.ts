@@ -18,6 +18,7 @@ import type {
   DirtyReport,
   GatewayApi,
   OrphanFile,
+  RestartFailure,
 } from "./gateway-api";
 import { isRecord } from "./json";
 
@@ -141,13 +142,22 @@ export class ConfigStore {
   /** The load failure message, when the initial load failed. */
   loadError: string | null = null;
   /** The dirty report from the latest refresh. */
-  dirty: DirtyReport = { dirty: false, pending_files: [], changed_sections: [] };
+  dirty: DirtyReport = {
+    dirty: false,
+    pending_files: [],
+    changed_sections: [],
+    restart_required: false,
+  };
   /** Unconfigured cache files from the latest refresh. */
   orphans: OrphanFile[] = [];
   /** Cache metadata used for per-model file status. */
   cache: CacheListEntry[] = [];
   /** The running profile's name from `GET /admin/status`; empty for none. */
   activeProfile = "";
+  /** Whether a supervisor runs the gateway, from `GET /admin/status`. */
+  supervised = false;
+  /** Why the last restart rolled back, from `GET /admin/status`. */
+  restartFailure: RestartFailure | null = null;
   /**
    * Counts completed reverts. A view that holds unsaved edits of its own
    * compares this on notify and discards them when it moved, so Revert
@@ -212,6 +222,8 @@ export class ConfigStore {
       this.orphans = visibleOrphans(orphans);
       this.cache = cache;
       this.activeProfile = status.profile;
+      this.supervised = status.supervised;
+      this.restartFailure = status.restart_failure;
       this.runningModels = status.models;
       this.chatTemplates = chatTemplates;
       this.loadError = null;

@@ -411,3 +411,162 @@ test("an Apply reporting restart_required raises the banner and the restart toas
   );
   assert.equal(root.querySelectorAll(".toast").length, 1, "one toast, no speech duplicate");
 });
+
+/** Polls `predicate` until it holds, failing with `what` after `ms`. */
+async function until(predicate, what, ms = 2_000) {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, `${what} within ${ms} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** Restart waits short enough for a test to see them end. */
+const FAST_RESTART = { restartPollMs: 5, restartTimeoutMs: 200 };
+
+/** The texts of every toast of `kind` on the page. */
+function toastTexts(root, kind) {
+  return [...root.ownerDocument.querySelectorAll(`.toast-${kind}`)].map(
+    (toast) => toast.textContent,
+  );
+}
+
+/** A stub with a pending change that takes a restart: an STT model edit. */
+function restartStub(options = {}) {
+  const config = modelsFixture();
+  const pending = structuredClone(config);
+  pending.stt_model[0].source = "models/ggml-large-v3.bin";
+  return gatewayStub({
+    key: "k",
+    config,
+    pending,
+    dirty: {
+      dirty: true,
+      pending_files: ["gateway.toml"],
+      changed_sections: ["stt_model"],
+      restart_required: true,
+    },
+    applyOutcome: { applied: ["gateway.toml"], reloaded: false, restart_required: true },
+    ...options,
+  });
+}
+
+test("a supervised gateway labels a change that takes a restart Restart to Apply", async () => {
+  const stub = restartStub({ supervised: true });
+  const { root } = await bootApp({ key: "k", stub });
+
+  assert.equal(root.querySelector(".apply-button").textContent, "Restart to Apply (1)");
+  assert.equal(
+    root.querySelector(".banner-apply").textContent,
+    "Restart to Apply",
+    "the previous-session banner words its Apply the same way",
+  );
+});
+
+test("an unsupervised gateway keeps Apply for a change that takes a restart", async () => {
+  const stub = restartStub();
+  const { root } = await bootApp({ key: "k", stub });
+
+  assert.equal(root.querySelector(".apply-button").textContent, "Apply (1)");
+  assert.equal(root.querySelector(".banner-apply").textContent, "Apply");
+});
+
+test("a supervised gateway keeps Apply for a change that applies live", async () => {
+  const stub = dirtyStub();
+  stub.state.supervised = true;
+  const { root } = await bootApp({ key: "k", stub });
+
+  assert.equal(root.querySelector(".apply-button").textContent, "Apply (1)");
+});
+
+test("Restart to Apply applies, restarts, and waits for the new gateway", async () => {
+  const stub = restartStub({ supervised: true });
+  const { root } = await bootApp({ key: "k", stub, options: FAST_RESTART });
+
+  // The overlay opens with the click, before the apply's first await.
+  root.querySelector(".apply-button").click();
+  assert.match(
+    root.ownerDocument.querySelector(".apply-overlay h2")?.textContent ?? "",
+    /Restarting gateway/,
+    "the overlay says the gateway is restarting",
+  );
+
+  await until(
+    () => toastTexts(root, "success").some((text) => /gateway restarted/.test(text)),
+    "the restart's success toast",
+  );
+
+  const urls = stub.calls.map((call) => call.url);
+  const apply = urls.findIndex((url) => url.endsWith("/admin/config-apply"));
+  const restart = urls.findIndex((url) => url.endsWith("/admin/restart"));
+  assert.ok(apply !== -1 && restart > apply, "the restart follows the apply");
+  assert.equal(stub.state.restartCalls, 1, "one restart");
+  assert.equal(root.querySelector(".apply-button"), null, "nothing is pending");
+  assert.equal(root.querySelector(".banner-restart").hidden, true, "no manual restart is asked for");
+  assert.equal(root.querySelector(".banner-restart-failure").hidden, true, "no failure");
+  assert.equal(root.ownerDocument.querySelector(".apply-overlay"), null, "the overlay closes");
+});
+
+test("a Restart to Apply whose gateway never comes back fails the overlay", async () => {
+  const stub = restartStub({ supervised: true, restartStalls: true });
+  const { root } = await bootApp({ key: "k", stub, options: FAST_RESTART });
+
+  root.querySelector(".apply-button").click();
+
+  await until(
+    () => toastTexts(root, "error").some((text) => /did not come back/.test(text)),
+    "the timeout's error toast",
+  );
+  assert.match(
+    root.ownerDocument.querySelector(".apply-overlay .field-error")?.textContent ?? "",
+    /did not come back/,
+    "the overlay holds the failure",
+  );
+  assert.equal(
+    toastTexts(root, "success").length,
+    0,
+    "a restart that never finished does not report success",
+  );
+});
+
+test("a Restart to Apply that rolls back raises the failure banner with the log tail", async () => {
+  const stub = restartStub({
+    supervised: true,
+    restartFailureAfterRestart: {
+      at: "2026-12-03T00:00:00Z",
+      exit: 1,
+      log_tail: "error: configuration error\n  caused by: RUNVIL_TEST_KEY is not set",
+    },
+  });
+  const { root } = await bootApp({ key: "k", stub, options: FAST_RESTART });
+
+  root.querySelector(".apply-button").click();
+
+  await until(
+    () => toastTexts(root, "error").some((text) => /restarted on the previous one/.test(text)),
+    "the rollback's error toast",
+  );
+  const banner = root.querySelector(".banner-restart-failure");
+  assert.equal(banner.hidden, false, "the failure banner shows");
+  assert.match(banner.textContent, /Restart failed; your changes were restored as pending/);
+  assert.match(
+    banner.querySelector("details pre").textContent,
+    /RUNVIL_TEST_KEY is not set/,
+    "the disclosure holds the failed gateway's log tail",
+  );
+  assert.equal(toastTexts(root, "success").length, 0, "a rollback does not report success");
+});
+
+test("a gateway that reports a rolled-back restart shows the failure banner at load", async () => {
+  const stub = gatewayStub({
+    key: "k",
+    config: modelsFixture(),
+    supervised: true,
+    restartFailure: { at: "2026-12-03T00:00:00Z", exit: 1, log_tail: "error: boot failed" },
+  });
+  const { root } = await bootApp({ key: "k", stub });
+
+  const banner = root.querySelector(".banner-restart-failure");
+  assert.equal(banner.hidden, false, "the banner shows for the reported rollback");
+  assert.equal(banner.querySelector("details pre").textContent, "error: boot failed");
+});
