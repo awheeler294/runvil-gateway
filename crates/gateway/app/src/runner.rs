@@ -87,6 +87,11 @@ pub struct ServeOptions {
     /// When running under a config that allows the gateway to bind to any free
     /// port, it will prefer this one.
     pub preferred_port: Option<u16>,
+
+    /// The salt for the `/auth` cookie's session proof; `None` generates
+    /// one. A supervised gateway uses its supervisor's, which every child
+    /// of that supervisor shares, so a restart keeps cookies valid.
+    pub handoff_salt: Option<crate::HandoffSalt>,
 }
 
 impl ServeOptions {
@@ -100,6 +105,7 @@ impl ServeOptions {
             browser: false,
             supervised: false,
             preferred_port: None,
+            handoff_salt: None,
         }
     }
 
@@ -123,6 +129,14 @@ impl ServeOptions {
     #[must_use]
     pub fn with_supervised(mut self, supervised: bool) -> Self {
         self.supervised = supervised;
+        self
+    }
+
+    /// Sets the salt for the `/auth` cookie's session proof, `None` to
+    /// generate one.
+    #[must_use]
+    pub fn with_handoff_salt(mut self, salt: Option<crate::HandoffSalt>) -> Self {
+        self.handoff_salt = salt;
         self
     }
 

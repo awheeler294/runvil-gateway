@@ -122,6 +122,7 @@ use gateway_routing::queue;
 use gateway_local as local;
 
 pub use crate::api_error::{ServeError, StartupError, StartupErrorKind};
+pub use crate::auth::HandoffSalt;
 #[cfg(not(feature = "local"))]
 use crate::boot_load::LOCAL_MODELS_UNSUPPORTED;
 #[cfg(not(feature = "stt"))]
@@ -365,15 +366,8 @@ impl AppState {
             shutdown: Arc::new(shutdown::ShutdownSignal::default()),
             supervised: false,
             restart_failure: None,
-            handoff_salt: {
-                // The OS-seeded CSPRNG, as for the generated bearer key:
-                // the salt keeps a harvested handoff cookie from ever
-                // resolving to the long-term key.
-                use rand::Rng as _;
-                let mut salt = [0u8; 32];
-                rand::rng().fill(&mut salt);
-                salt
-            },
+            // A supervised gateway replaces it with its supervisor's.
+            handoff_salt: auth::HandoffSalt::generate().bytes(),
             #[cfg(feature = "stt")]
             speech,
             #[cfg(test)]

@@ -262,7 +262,9 @@ fn serve_thread(
     let boot_profile = profiles.active.clone();
     let rollback_config_path = profiles.config_path.clone();
     let gateway = match Gateway::new_with_hub(&config, profiles, hub) {
-        Ok(gateway) => gateway.with_supervised(options.supervised),
+        Ok(gateway) => gateway
+            .with_supervised(options.supervised)
+            .with_handoff_salt(options.handoff_salt),
         Err(error) => {
             let _ = ready.send(Err(error));
             return Ok(());

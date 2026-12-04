@@ -297,6 +297,11 @@ fn a_supervised_second_instance_hands_off_silently() {
         .spawn()
         .expect("the second gateway should spawn");
 
+    // A supervised gateway reads its supervisor's handoff salt first.
+    gateway::HandoffSalt::generate()
+        .write_line(second.stdin.as_mut().expect("stdin is piped"))
+        .expect("sending the handoff salt should succeed");
+
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = second

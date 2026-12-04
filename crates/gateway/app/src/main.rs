@@ -62,7 +62,7 @@ fn main() -> ExitCode {
         );
     }
 
-    let app_options = match parse_args(std::env::args_os()) {
+    let mut app_options = match parse_args(std::env::args_os()) {
         Ok(options) => options,
 
         // clap returns `--help` and `--version` through the error channel.
@@ -88,6 +88,21 @@ fn main() -> ExitCode {
             gateway::diagnostics_json(app_options.serve.config_path)
         );
         return ExitCode::SUCCESS;
+    }
+
+    // A supervised child's first stdin line is its supervisor's handoff
+    // salt, shared by every child of that supervisor, so a restart keeps the
+    // Settings page's `/auth` cookie valid. The watchdog reads the rest.
+    if app_options.serve.supervised {
+        let salt = gateway::HandoffSalt::read_line(&mut std::io::stdin().lock());
+
+        if salt.is_none() {
+            eprintln!(
+                "warning: the supervisor sent no handoff salt; a restart will sign the Settings page out"
+            );
+        }
+
+        app_options.serve = app_options.serve.with_handoff_salt(salt);
     }
 
     #[cfg(feature = "test-fixtures")]

@@ -62,6 +62,11 @@ async fn a_supervised_gateway_exits_with_restart_requested() {
         .spawn()
         .expect("the supervised gateway should spawn");
 
+    // A supervised gateway reads its supervisor's handoff salt first.
+    gateway::HandoffSalt::generate()
+        .write_line(child.stdin.as_mut().expect("stdin is piped"))
+        .expect("sending the handoff salt should succeed");
+
     let connection = wait_for_connection(
         &temp.path().join(".runvil").join("run"),
         Duration::from_secs(30),

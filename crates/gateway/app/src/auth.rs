@@ -28,6 +28,9 @@ use crate::error::GatewayError;
 /// with the config surface.
 pub(crate) mod primitives;
 
+mod salt;
+pub use salt::HandoffSalt;
+
 /// The request headers plus the peer address, as [`check_auth`]
 /// needs them.
 ///

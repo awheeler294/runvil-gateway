@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gateway::{AppOptions, RESTART_REQUESTED};
+use gateway::{AppOptions, HandoffSalt, RESTART_REQUESTED};
 use gateway_api_discovery::{GatewayDiscoveryFile, LaunchLock};
 
 /// How long a launched child has to publish its discovery file.
@@ -49,6 +49,10 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
+    // One salt for the supervisor's lifetime: the `/auth` cookie a child
+    // mints stays valid in every child after it.
+    let handoff_salt = HandoffSalt::generate();
+
     let interrupt = Arc::new(Interrupt::default());
     install_ctrl_c_handler(Arc::clone(&interrupt));
 
@@ -72,13 +76,14 @@ pub(crate) fn run(options: &AppOptions, _launch_lock: LaunchLock) -> ExitCode {
             child_options
         };
 
-        let mut child = match SupervisedChild::spawn(&child_options, &run_dir, &interrupt) {
-            Ok(child) => child,
-            Err(error) => {
-                eprintln!("error: could not start the gateway: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let mut child =
+            match SupervisedChild::spawn(&child_options, &run_dir, &interrupt, handoff_salt) {
+                Ok(child) => child,
+                Err(error) => {
+                    eprintln!("error: could not start the gateway: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
 
         // Only the first launch opens the browser (or not), subsequent restarts never should.
         browser = false;
@@ -208,10 +213,21 @@ impl<'a> SupervisedChild<'a> {
         options: &AppOptions,
         run_dir: &'a PathBuf,
         interrupt: &Interrupt,
+        handoff_salt: HandoffSalt,
     ) -> std::io::Result<Self> {
         let mut process = build_child_command(options).spawn()?;
 
-        interrupt.hold(process.stdin.take());
+        let mut stdin = process.stdin.take();
+
+        // The child reads its handoff salt first; every child gets the same
+        // one, so a restart keeps the Settings page signed in.
+        if let Some(pipe) = stdin.as_mut()
+            && let Err(error) = handoff_salt.write_line(pipe)
+        {
+            eprintln!("warning: could not send the gateway its handoff salt: {error}");
+        }
+
+        interrupt.hold(stdin);
 
         let forwarders = [
             process

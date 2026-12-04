@@ -79,6 +79,16 @@ impl Gateway {
         self
     }
 
+    /// Uses `salt` for the `/auth` cookie's session proof instead of the
+    /// generated one, when there is one.
+    pub(super) fn with_handoff_salt(mut self, salt: Option<crate::HandoffSalt>) -> Gateway {
+        if let Some(salt) = salt {
+            self.state.handoff_salt = salt.bytes();
+        }
+
+        self
+    }
+
     /// Sets the record of the last restart's rollback, for
     /// `GET /admin/status` to report.
     pub(super) fn with_restart_failure(
